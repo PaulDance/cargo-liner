@@ -7,6 +7,37 @@
 ## Miscellaneous
 -->
 
+# [Version 0.11.1 (05/12/2026)](https://crates.io/crates/cargo-liner/0.11.1)
+## Fixes
+
+Fixed #8, a long-standing bug related to version resolution accuracy during the
+version check. This is achieved by replacing `cargo search` with temporary
+crates depending on the requested packages, along with some other hacks, in
+order to correctly resolve the version requirements. Doing this is considerably
+slower, but at least it is correct. This may be revised in the future by
+switching to `cargo info` instead, which will require migrating to package IDs
+instead of version requirements, potentially keeping a layer of backwards
+compatibility for some time at least.
+
+## Testing
+
+ * New tests are added covering the problematic case.
+ * Other tests are added covering the implementation details.
+ * Existing tests are basically untouched, so the change should be fine.
+
+## Documentation
+
+ * `README.md`: the mentions of `cargo search` have been removed.
+ * `CHANGELOG.md`: these new update notes.
+
+## Miscellaneous
+
+ * The dependencies have been updated to their latest versions.
+ * The MSRV has been bumped a few times, mostly for dependency updates.
+ * Due to the 1.100 Cargo release containing new lints, the manifest's
+   `package.homepage` key has been removed.
+
+
 # [Version 0.11.0 (14/07/2026)](https://crates.io/crates/cargo-liner/0.11.0)
 ## Features
 
