@@ -1,6 +1,4 @@
  INFO  cargo_liner::cargo > Fetching latest package versions...
-    Updating `dummy-registry` index
-note: to learn more about a package, run `cargo info <name>`
  INFO  cargo_liner::commands::ship > Results:
 ┌──────┬─────────────┬─────────────┬────────┐
 │ Name │ Old version │ New version │ Status │
@@ -31,7 +29,7 @@ Error:
    2: Cargo process finished unsuccessfully: [EXIT_STATUS]: 101
 
 Location:
-   src/cargo.rs:179
+   src/[..].rs:[..]
 
 Note: This can happen for many reasons.
 Suggestion: Read Cargo's output.

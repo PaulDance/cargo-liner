@@ -1,6 +1,5 @@
 use cargo_test_macro::cargo_test;
 use cargo_test_support::registry::Package;
-use indoc::indoc;
 use snapbox::IntoData;
 use tempfile::TempDir;
 
@@ -411,6 +410,26 @@ fn validate_ship_selfupdate_customization() {
             "fixtures/ship/validate_ship_skipcheck_force_update.stderr"
         ]);
     assert_installed("cargo-liner");
+}
+
+/// See #8.
+#[cargo_test]
+fn validate_ship_version_check_no_fp() {
+    let _reg = init_registry();
+    fake_install("abc", "0.0.0", true);
+    fake_publish("abc", "0.0.0");
+    fake_publish("abc", "0.0.1");
+    write_user_config(&["[packages]", "abc = '=0.0.0'"]);
+
+    cargo_liner!()
+        .args(["ship", "--no-self"])
+        .assert()
+        .success()
+        .stdout_eq("".into_data().raw())
+        .stderr_eq(snapbox::file![
+            "fixtures/ship/validate_ship_version_check_no_fp.stderr"
+        ]);
+    assert_installed("abc");
 }
 
 #[cargo_test]
@@ -940,15 +959,7 @@ fn validate_ship_verbosity_qqq() {
         .assert()
         .success()
         .stdout_eq("".into_data().raw())
-        .stderr_eq(
-            indoc!(
-                "
-                    Updating `dummy-registry` index
-                note: to learn more about a package, run `cargo info <name>`
-                "
-            )
-            .raw(),
-        );
+        .stderr_eq("".into_data().raw());
     assert_installed("pkg");
 }
 

@@ -32,12 +32,12 @@ pub fn run(config: &EffectiveShipConfig, colorizer: &Colorizer, cargo_verbosity:
         let cct =
             CargoCratesToml::parse_file().wrap_err("Failed to parse Cargo's .crates.toml file.")?;
         let old_vers = cct.clone().into_name_versions();
-        let new_vers = cargo::search_exact_all(
+        let new_vers = cargo::resolve_latest_versions(
             &config
                 .packages
                 .iter()
                 .filter(|(_, pkg)| !pkg.effective_skip_check())
-                .map(|(name, _)| name.clone())
+                .map(|(name, pkg)| (&**name, pkg))
                 .collect::<Vec<_>>(),
         )
         .wrap_err("Failed to fetch the latest versions of the configured packages.")?;

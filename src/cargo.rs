@@ -6,15 +6,15 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::{env, io, iter};
+use std::process::{Command, Stdio};
+use std::{env, fs, io, iter, thread};
 
 use clap::ColorChoice;
 use color_eyre::Section;
 use color_eyre::eyre::{self, Result, WrapErr, eyre};
-use log::Level;
-use regex::Regex;
 use semver::Version;
+use serde::Deserialize;
+use tempfile::TempDir;
 
 use crate::cli::BinstallChoice;
 use crate::config::DetailedPackageReq;
@@ -617,117 +617,294 @@ pub fn uninstall_all(
     err_rep.map_or(Ok(()), Err)
 }
 
-/// Spawns `cargo search` for the given package with only stdout piped and
-/// returns the corresponding child process handle to be used with
-/// [`finish_search_exact`].
-fn spawn_search_exact(pkg: &str) -> Result<Child> {
-    // HACK: detect the test context in order to adapt the execution to it.
-    let is_test = context_seems_testing(true);
-    let mut cmd = Command::new(env_var()?);
+/// Resolves the latest available versions of the given packages compatible
+/// with the specified version requirements.
+///
+/// This is a fan-out fan-in parallelization of [`resolve_latest_version`].
+pub fn resolve_latest_versions(
+    pkgs: &[(&str, &DetailedPackageReq)],
+) -> Result<BTreeMap<String, Version>> {
+    log::info!("Fetching latest package versions...");
+    let rust_edition =
+        latest_rust_edition().wrap_err("Failed to determine the latest available Rust edition.")?;
+    let rust_version =
+        current_rust_version().wrap_err("Failed to determine the current Rust version.")?;
 
-    cmd.stdin(Stdio::null());
-    cmd.stderr(if is_test || log::log_enabled!(Level::Debug) {
-        Stdio::inherit()
-    } else {
-        Stdio::null()
-    });
-    cmd.stdout(Stdio::piped());
-    cmd.args(["--color=never", "search"]);
+    log::debug!("Starting resolution threads...");
+    thread::scope(|thread_scope| {
+        let mut threads = Vec::new();
+        let mut vers = BTreeMap::new();
 
-    if is_test {
-        cmd.arg("--registry=dummy-registry");
-    }
+        for (pkg_name, pkg_req) in pkgs {
+            threads.push(
+                thread_scope.spawn(|| {
+                    resolve_latest_version(pkg_name, pkg_req, rust_edition, &rust_version)
+                }),
+            );
+        }
 
-    cmd.args(["--limit=1", "--", pkg]);
+        log::debug!("Waiting for each resolution thread to finish...");
+        for ((pkg_name, _), thread) in pkgs.iter().zip(threads) {
+            vers.insert(
+                (*pkg_name).to_owned(),
+                thread
+                    .join()
+                    // Bubble panics up.
+                    .unwrap()
+                    .wrap_err_with(|| format!("The resolution thread for {pkg_name:?} failed."))
+                    .suggestion(
+                        "Use `ship --no-fail-fast` to ignore this and continue \
+                         on with other packages.",
+                    )?,
+            );
+        }
 
-    log_cmd(&cmd);
-    cmd.spawn()
-        .wrap_err("Failed to spawn Cargo.")
-        .note("This can happen for many reasons, but it should not happen easily at this point.")
-        .suggestion("Read the underlying error message.")
+        Ok(vers)
+    })
 }
 
-/// Waits for the given child process as spawned by [`spawn_search_exact`] to
-/// finish and extract the received package version from the output.
-fn finish_search_exact(pkg: &str, proc: Child) -> Result<Version> {
-    let out = proc
-        .wait_with_output()
-        .wrap_err_with(|| format!("Failed to wait for the Cargo child process for {pkg:?}."))
+/// Resolves the latest available version of the given package compatible with
+/// the specified version requirement.
+///
+/// This employs a series of hacks in order to obtain, most notably creating a
+/// temporary crate specifying the specified package requirement.
+fn resolve_latest_version(
+    pkg_name: &str,
+    pkg_req: &DetailedPackageReq,
+    rust_edition: u16,
+    rust_version: &str,
+) -> Result<Version> {
+    let tmp_dir = TempDir::with_prefix(clap::crate_name!())
+        .wrap_err("Failed to create a temporary directory.")
         .note("This can happen for many reasons, but it should not happen easily at this point.")
         .suggestion("Read the underlying error message.")?;
 
-    if !out.status.success() {
-        eyre::bail!(
-            "Search for {:?} failed on {:?} with stderr: {:?}",
-            pkg,
-            out.status.code(),
-            String::from_utf8(out.stderr),
-        );
-    }
+    fs::write(
+        tmp_dir.path().join("Cargo.toml"),
+        temporary_crate_manifest(pkg_name, pkg_req, rust_edition, rust_version),
+    )
+    .wrap_err("Failed to write a file to a temporary directory.")
+    .note("This can happen for many reasons, but it should not happen easily at this point.")
+    .suggestion("Read the underlying error message.")?;
 
-    let stdout = String::from_utf8(out.stdout)
+    let mut cmd = Command::new(env_var()?);
+    cmd.arg("generate-lockfile");
+    cmd.current_dir(tmp_dir.path());
+    log_cmd(&cmd);
+    let out = cmd
+        .output()
+        .wrap_err("Failed to execute Cargo.")
+        .note("This can happen for many reasons, but it should not happen easily at this point.")
+        .suggestion("Read the underlying error message.")?;
+    out.status.success().then_some(()).ok_or_else(|| {
+        eyre!(
+            "Command failed with status: {:#?} and stderr: {:#?}.",
+            out.status,
+            String::from_utf8(out.stderr),
+        )
+        .note("This can happen for many reasons.")
+        .suggestion("Read Cargo's output.")
+    })?;
+
+    let lockfile_contents = String::from_utf8(
+        fs::read(tmp_dir.path().join("Cargo.lock"))
+            .wrap_err("Failed to read a temporary crate's `Cargo.lock`.")
+            .note(
+                "This can happen for many reasons, but it should not happen easily at this point.",
+            )
+            .suggestion("Read the underlying error message.")?,
+    )
+    .wrap_err("The temporary crate's `Cargo.lock` is not valid UTF-8.")
+    .note("This can happen for many reasons, but it should not happen easily at this point.")
+    .suggestion("Read the underlying error message.")?;
+    log::trace!("Read lockfile contents: {lockfile_contents:?}");
+
+    let lockfile = toml::from_str::<'_, Lockfile>(&lockfile_contents)
+        .wrap_err("Failed to parse a temporary crate's `Cargo.lock`.")
+        .note("This really should not happen.")
+        .suggestion(crate::OPEN_ISSUE_MSG)?;
+    log::debug!("Parsed lockfile: {lockfile:#?}");
+
+    lockfile
+        .packages
+        .into_iter()
+        .find_map(|pkg| pkg.name.eq(pkg_name).then_some(pkg.version))
+        .ok_or_else(|| {
+            eyre!(
+                "The temporary crate's generated lockfile does not contain the requested package."
+            )
+            .note("This really should not happen.")
+            .suggestion(crate::OPEN_ISSUE_MSG)
+        })
+}
+
+/// Returns the contents of a `Cargo.toml` file for resolving the given
+/// package's latest version, with respect to the specified constraints.
+fn temporary_crate_manifest(
+    pkg_name: &str,
+    pkg_req: &DetailedPackageReq,
+    rust_edition: u16,
+    rust_version: &str,
+) -> String {
+    format!(
+        "
+            [package]
+            name = '__tmp__'
+            edition = '{rust_edition}'
+            {cond_rust_version}
+            [lib]
+            path = ''
+            [dependencies.'{pkg_name}']
+            version = '{pkg_req_ver}'
+            default-features = {pkg_req_def_feats}
+            features = {pkg_req_feats:?}
+            {cond_pkg_registry}
+            {cond_pkg_path}
+            {cond_pkg_git}
+            {cond_pkg_branch}
+            {cond_pkg_tag}
+            {cond_pkg_rev}
+        ",
+        cond_rust_version = if pkg_req.ignore_rust_version {
+            String::new()
+        } else {
+            format!("rust-version = '{rust_version}'")
+        },
+        pkg_req_def_feats = pkg_req.default_features,
+        pkg_req_feats = pkg_req.features,
+        pkg_req_ver = pkg_req.version,
+        cond_pkg_registry = pkg_req
+            .registry
+            .as_ref()
+            .map_or_default(|r| format!("registry = '{r}'")),
+        cond_pkg_path = pkg_req
+            .path
+            .as_ref()
+            .map_or_default(|p| format!("path = '{p}'")),
+        cond_pkg_git = pkg_req
+            .git
+            .as_ref()
+            .map_or_default(|g| format!("git = '{g}'")),
+        cond_pkg_branch = pkg_req
+            .branch
+            .as_ref()
+            .map_or_default(|b| format!("branch = '{b}'")),
+        cond_pkg_tag = pkg_req
+            .tag
+            .as_ref()
+            .map_or_default(|t| format!("tag = '{t}'")),
+        cond_pkg_rev = pkg_req
+            .rev
+            .as_ref()
+            .map_or_default(|r| format!("rev = '{r}'")),
+    )
+}
+
+/// The partial contents of a `Cargo.lock` file.
+#[derive(Deserialize, Debug)]
+struct Lockfile {
+    #[serde(rename = "package")]
+    packages: Vec<LockfilePackage>,
+}
+
+/// A partial package entry in [`Lockfile`].
+#[derive(Deserialize, Debug)]
+struct LockfilePackage {
+    name: String,
+    version: Version,
+}
+
+/// Extracts and parses the latest available Rust edition from Cargo output.
+fn latest_rust_edition() -> Result<u16> {
+    let mut cmd = Command::new(env_var()?);
+    cmd.args(["new", "--help"]);
+    // Avoid line wraps.
+    cmd.env("COLUMNS", "1000");
+    // Avoid coloring pollution.
+    cmd.env("CARGO_TERM_COLOR", "never");
+
+    log_cmd(&cmd);
+    let out = cmd
+        .output()
+        .wrap_err("Failed to execute Cargo.")
+        .note("This can happen for many reasons, but it should not happen easily at this point.")
+        .suggestion("Read the underlying error message.")?;
+    out.status.success().then_some(()).ok_or_else(|| {
+        eyre!(
+            "Command failed with status: {:#?} and stderr: {:#?}.",
+            out.status,
+            String::from_utf8(out.stderr),
+        )
+        .note("This can happen for many reasons.")
+        .suggestion("Read Cargo's output.")
+    })?;
+
+    let out_str = String::from_utf8(out.stdout)
         .wrap_err("Failed to decode the standard output.")
         .note("This really should not happen.")
         .suggestion(crate::OPEN_ISSUE_MSG)?;
-    log::trace!("Search for {pkg:?} got: {stdout:?}");
+    log::trace!("Got: {out_str:#?}.");
 
-    // See https://semver.org/#backusnaur-form-grammar-for-valid-semver-versions.
-    let ver = Regex::new(&format!(r#"{pkg}\s=\s"([0-9a-zA-Z.+-]+)"\s+#.*"#))
-        .wrap_err_with(|| format!("Failed to build the search regex for {pkg:?}."))
-        .note("This can happen if the package name contains some special characters.")
-        .suggestion("Check that the name is the intended one or open an issue.")?
-        .captures(
-            stdout
-                .lines()
-                .next()
-                .ok_or_else(|| eyre!("Not at least one line in search output for {pkg:#?}."))
-                .suggestion("Check that the package does indeed exist.")?,
-        )
-        .ok_or_else(|| eyre!("No regex capture while parsing search output for {pkg:#?}."))
-        .suggestion("Check that the package does indeed exist.")?
-        .get(1)
-        .ok_or_else(|| eyre!("Version not captured by regex matching search output for {pkg:#?}."))
-        .note(
-            "This should not easily happen at this point: the search returned the wanted package.",
-        )
+    out_str
+        .lines()
+        .find(|l| l.starts_with("      --edition <YEAR>"))
+        .ok_or_else(|| eyre!("`cargo new --help` does not contain an entry for `--edition`."))
+        .note("This really should not happen.")
         .suggestion(crate::OPEN_ISSUE_MSG)?
-        .as_str()
-        .parse::<Version>()
-        .wrap_err_with(|| format!("Failed to parse the version received for {pkg:?}."))
-        .note(
-            "This should not easily happen at this point: the search returned the wanted package.",
-        )
-        .suggestion(crate::OPEN_ISSUE_MSG)?;
-    log::trace!("Parsed version is: {ver:#?}.");
-
-    Ok(ver)
+        .strip_suffix("]")
+        .ok_or_else(|| eyre!("`cargo new --help`'s entry for `--edition` does not end with `]`."))
+        .note("This really should not happen.")
+        .suggestion(crate::OPEN_ISSUE_MSG)?
+        .rsplit(": ")
+        .next()
+        .ok_or_else(|| eyre!("`cargo new --help`'s entry for `--edition` does not contain `: `."))
+        .note("This really should not happen.")
+        .suggestion(crate::OPEN_ISSUE_MSG)?
+        .rsplit(", ")
+        .next()
+        .ok_or_else(|| eyre!("`cargo new --help`'s entry for `--edition` does not contain `, `."))
+        .note("This really should not happen.")
+        .suggestion(crate::OPEN_ISSUE_MSG)?
+        .parse()
+        .wrap_err("Failed to parse the extracted Rust edition year string.")
+        .note("This really should not happen.")
+        .suggestion(crate::OPEN_ISSUE_MSG)
 }
 
-/// Runs `*_search_exact` for all packages in the given list and returns the
-/// thus fetched versions in the collected map.
-pub fn search_exact_all(pkgs: &[impl AsRef<str>]) -> Result<BTreeMap<String, Version>> {
-    log::info!("Fetching latest package versions...");
-    let mut procs = Vec::new();
-    let mut vers = BTreeMap::new();
+/// Extracts and parses the current Rust version from Cargo output.
+fn current_rust_version() -> Result<String> {
+    let mut cmd = Command::new(env_var()?);
+    cmd.args(["--version", "--verbose"]);
 
-    log::debug!("Spawning search child processes in parallel...");
-    for pkg in pkgs.iter().map(AsRef::as_ref) {
-        procs.push(
-            spawn_search_exact(pkg)
-                .wrap_err_with(|| format!("Failed to spawn search for {pkg:?}."))?,
-        );
-    }
+    log_cmd(&cmd);
+    let out = cmd
+        .output()
+        .wrap_err("Failed to execute Cargo.")
+        .note("This can happen for many reasons, but it should not happen easily at this point.")
+        .suggestion("Read the underlying error message.")?;
+    out.status.success().then_some(()).ok_or_else(|| {
+        eyre!(
+            "Command failed with status: {:#?} and stderr: {:#?}.",
+            out.status,
+            String::from_utf8(out.stderr),
+        )
+        .note("This can happen for many reasons.")
+        .suggestion("Read Cargo's output.")
+    })?;
 
-    log::debug!("Waiting for each search child processes to finish...");
-    for (pkg, proc) in pkgs.iter().map(AsRef::as_ref).zip(procs) {
-        vers.insert(
-            pkg.to_owned(),
-            finish_search_exact(pkg, proc)
-                .wrap_err_with(|| format!("Failed to finish search for {pkg:?}."))?,
-        );
-    }
+    let out_str = String::from_utf8(out.stdout)
+        .wrap_err("Failed to decode the standard output.")
+        .note("This really should not happen.")
+        .suggestion(crate::OPEN_ISSUE_MSG)?;
+    log::trace!("Got: {out_str:#?}.");
 
-    Ok(vers)
+    out_str
+        .lines()
+        .find_map(|l| l.strip_prefix("release: "))
+        .ok_or_else(|| eyre!("`cargo -Vv` does not contain an entry for `release: `."))
+        .note("This really should not happen.")
+        .suggestion(crate::OPEN_ISSUE_MSG)
+        .map(ToOwned::to_owned)
 }
 
 /// Runs `cargo config get` with the given configuration key and returns the
@@ -759,6 +936,8 @@ pub fn config_get(key: &str) -> Result<String> {
             out.status,
             String::from_utf8(out.stderr),
         )
+        .note("This can happen for many reasons.")
+        .suggestion("Read Cargo's output.")
     })?;
 
     let out_str = String::from_utf8(out.stdout)
@@ -813,6 +992,7 @@ fn log_cmd(cmd: &Command) {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::{LazyLock, Mutex};
 
     use cargo_test_macro::cargo_test;
@@ -822,73 +1002,152 @@ mod tests {
 
     const SELF: &str = clap::crate_name!();
     const NONE: &str = "azertyuiop-qsdfghjklm_wxcvbn";
+    const RUST_EDITION: u16 = 2024;
+    const RUST_VERSION: &str = "1.100.0";
     static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     #[cargo_test]
-    fn test_singlethreaded_searchspawn_self_isok() -> Result<()> {
-        let _lk = LOCK.lock();
-        let _reg = testing::init_registry();
-        testing::fake_publish(SELF, "0.0.0");
-        testing::set_env();
-
-        let proc = spawn_search_exact(SELF)?;
-        assert_ne!(proc.id(), 0);
-        assert!(proc.stdin.is_none());
-        assert!(proc.stderr.is_none());
-        assert!(proc.stdout.is_some());
-
-        let res = proc.wait_with_output()?;
-        assert!(res.status.success());
-        assert!(String::from_utf8(res.stdout)?.lines().count() > 0);
-
-        Ok(())
-    }
-
-    #[cargo_test]
-    fn test_singlethreaded_searchfinish_self_isok() -> Result<()> {
+    fn test_singlethreaded_resolve_self_isok() -> Result<()> {
         let _lk = LOCK.lock();
         let _reg = testing::init_registry();
         testing::fake_publish(SELF, "0.0.0");
         testing::set_env();
 
         assert!(
-            finish_search_exact(SELF, spawn_search_exact(SELF)?)?
-                <= clap::crate_version!().parse()?
+            resolve_latest_version(
+                SELF,
+                &DetailedPackageReq {
+                    version: "0.0.0".parse()?,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            )? <= clap::crate_version!().parse()?
         );
         Ok(())
     }
 
     #[cargo_test]
-    fn test_singlethreaded_searchspawn_none_isok() -> Result<()> {
+    fn test_singlethreaded_resolve_none_iserr() -> Result<()> {
         let _lk = LOCK.lock();
         let _reg = testing::init_registry();
         testing::set_env();
 
-        let proc = spawn_search_exact(NONE)?;
-        assert_ne!(proc.id(), 0);
-        assert!(proc.stdin.is_none());
-        assert!(proc.stderr.is_none());
-        assert!(proc.stdout.is_some());
-
-        let res = proc.wait_with_output()?;
-        assert!(res.status.success());
-        assert_eq!(String::from_utf8(res.stdout)?.lines().count(), 0);
-
+        assert!(
+            resolve_latest_version(
+                NONE,
+                &DetailedPackageReq {
+                    version: "0.0.0".parse()?,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            )
+            .is_err()
+        );
         Ok(())
     }
 
     #[cargo_test]
-    fn test_singlethreaded_searchfinish_none_iserr() -> Result<()> {
+    fn test_singlethreaded_resolve_self_unblocked_update() -> Result<()> {
         let _lk = LOCK.lock();
         let _reg = testing::init_registry();
+        testing::fake_publish(SELF, "0.1.0");
+        testing::fake_publish(SELF, "0.1.1");
         testing::set_env();
 
-        assert!(finish_search_exact(NONE, spawn_search_exact(NONE)?).is_err());
+        // An update is available and compatible: it should be picked up.
+        assert_eq!(
+            resolve_latest_version(
+                SELF,
+                &DetailedPackageReq {
+                    version: "0.1.0".parse()?,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            )?,
+            "0.1.1".parse()?,
+        );
         Ok(())
     }
 
     #[cargo_test]
-    fn test_singlethreaded_searchall_selfandothers_isok() -> Result<()> {
+    fn test_singlethreaded_resolve_self_blocked_update() -> Result<()> {
+        let _lk = LOCK.lock();
+        let _reg = testing::init_registry();
+        testing::fake_publish(SELF, "0.1.0");
+        testing::fake_publish(SELF, "0.1.1");
+        testing::set_env();
+
+        // An update is available, but is blocked: it should be ignored.
+        assert_eq!(
+            resolve_latest_version(
+                SELF,
+                &DetailedPackageReq {
+                    version: "=0.1.0".parse()?,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            )?,
+            "0.1.0".parse()?,
+        );
+        Ok(())
+    }
+
+    #[cargo_test]
+    fn test_singlethreaded_resolve_self_incompatible_update() -> Result<()> {
+        let _lk = LOCK.lock();
+        let _reg = testing::init_registry();
+        testing::fake_publish(SELF, "0.1.0");
+        testing::fake_publish(SELF, "0.2.0");
+        testing::set_env();
+
+        // An update is available, but is incompatible: it should be ignored.
+        assert_eq!(
+            resolve_latest_version(
+                SELF,
+                &DetailedPackageReq {
+                    version: "0.1.0".parse()?,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            )?,
+            "0.1.0".parse()?,
+        );
+        Ok(())
+    }
+
+    #[cargo_test]
+    fn test_singlethreaded_resolve_self_partially_compatible_update() -> Result<()> {
+        let _lk = LOCK.lock();
+        let _reg = testing::init_registry();
+        testing::fake_publish(SELF, "0.1.0");
+        testing::fake_publish(SELF, "0.1.1");
+        testing::fake_publish(SELF, "0.2.0");
+        testing::set_env();
+
+        // Two updates are available, but only one is compatible: only that one
+        // should be picked up and the other should be ignored.
+        assert_eq!(
+            resolve_latest_version(
+                SELF,
+                &DetailedPackageReq {
+                    version: "0.1.0".parse()?,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            )?,
+            "0.1.1".parse()?,
+        );
+        Ok(())
+    }
+
+    #[cargo_test]
+    fn test_singlethreaded_resolvemany_selfandothers_isok() -> Result<()> {
         let _lk = LOCK.lock();
         let _reg = testing::init_registry();
         testing::fake_publish_all([
@@ -899,7 +1158,36 @@ mod tests {
         ]);
         testing::set_env();
 
-        for (pkg, ver) in search_exact_all(&[SELF, "cargo-expand", "cargo-tarpaulin", "bat"])? {
+        for (pkg, ver) in resolve_latest_versions(&[
+            (
+                SELF,
+                &DetailedPackageReq {
+                    version: clap::crate_version!().parse()?,
+                    ..Default::default()
+                },
+            ),
+            (
+                "cargo-expand",
+                &DetailedPackageReq {
+                    version: "1.0.79".parse()?,
+                    ..Default::default()
+                },
+            ),
+            (
+                "cargo-tarpaulin",
+                &DetailedPackageReq {
+                    version: "0.27.3".parse()?,
+                    ..Default::default()
+                },
+            ),
+            (
+                "bat",
+                &DetailedPackageReq {
+                    version: "0.24.0".parse()?,
+                    ..Default::default()
+                },
+            ),
+        ])? {
             assert_eq!(
                 ver,
                 match &*pkg {
@@ -916,12 +1204,21 @@ mod tests {
     }
 
     #[cargo_test]
-    fn test_singlethreaded_searchall_none_iserr() {
+    fn test_singlethreaded_resolvemany_none_iserr() {
         let _lk = LOCK.lock();
         let _reg = testing::init_registry();
         testing::set_env();
 
-        assert!(search_exact_all(&[NONE]).is_err());
+        assert!(
+            resolve_latest_versions(&[(
+                NONE,
+                &DetailedPackageReq {
+                    version: "0.0.0".parse().unwrap(),
+                    ..Default::default()
+                }
+            )])
+            .is_err()
+        );
     }
 
     #[cargo_test(public_network_test)]
@@ -1013,5 +1310,359 @@ mod tests {
         // SAFETY: mutually-exclusive test execution.
         unsafe { env::remove_var("CARGO_INSTALL_ROOT") };
         Ok(())
+    }
+
+    #[test]
+    fn test_latest_rust_edition() {
+        assert_matches!(latest_rust_edition().unwrap(), 2015 | 2018 | 2021 | 2024);
+    }
+
+    #[test]
+    fn test_current_rust_version() {
+        let rust_version = current_rust_version().unwrap().parse::<Version>().unwrap();
+        dbg!(&rust_version);
+        assert_eq!(rust_version.major, 1);
+        assert_ne!(rust_version.minor, 0);
+        assert!(rust_version.patch <= 5);
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_minimal() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_norustversion() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    ignore_rust_version: true,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            \n            \
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_nodefaultfeatures() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    default_features: false,
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = false
+            features = []
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_features() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    features: vec!["x".to_owned(), "y".to_owned(), "z".to_owned()],
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = [\"x\", \"y\", \"z\"]
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_registry() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    registry: Some("hello".to_owned()),
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            registry = 'hello'
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_path() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    path: Some("hello".to_owned()),
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            \n            \
+            path = 'hello'
+            \n            \
+            \n            \
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_git() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    git: Some("hello".to_owned()),
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            \n            \
+            \n            \
+            git = 'hello'
+            \n            \
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_branch() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    branch: Some("hello".to_owned()),
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            \n            \
+            \n            \
+            \n            \
+            branch = 'hello'
+            \n            \
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_tag() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    tag: Some("hello".to_owned()),
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            tag = 'hello'
+            \n        \
+            ",
+        );
+    }
+
+    #[test]
+    fn test_temporary_crate_manifest_rev() {
+        assert_eq!(
+            &temporary_crate_manifest(
+                "abc",
+                &DetailedPackageReq {
+                    version: "0.1.0".parse().unwrap(),
+                    rev: Some("hello".to_owned()),
+                    ..Default::default()
+                },
+                RUST_EDITION,
+                RUST_VERSION
+            ),
+            "
+            [package]
+            name = '__tmp__'
+            edition = '2024'
+            rust-version = '1.100.0'
+            [lib]
+            path = ''
+            [dependencies.'abc']
+            version = '^0.1.0'
+            default-features = true
+            features = []
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            \n            \
+            rev = 'hello'\
+            \n        \
+            ",
+        );
     }
 }

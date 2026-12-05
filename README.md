@@ -70,8 +70,7 @@ them up-to-date by editing a small and stable configuration file located at
 Goals:
  * Simple and intuitive API.
  * Stable configuration file: avoid editing it automatically.
- * Actually use `cargo install` or `cargo binstall`, `cargo search` or `cargo
-   config get` and not much else.
+ * Actually use `cargo install` or `cargo binstall` and not much else.
 
 Non-goals:
  * Super-duper stability guarantees.
@@ -103,12 +102,12 @@ and *synchronization*.
 
 The current project therefore inspires itself from tools such as [zplug] for
 Zsh and [vim-plug] for Vim by taking orders from a central configuration file.
-The tool then simply runs `cargo search` for all packages listed in that file
-in order to retrieve their latest versions available and then `cargo install`
-for those that do indeed need an install or update using the results from the
-search. That enables one to install and maintain all packages up-to-date, but
-also to keep all of one's workstations synchronized by sharing the file between
-them in some way, using Git for example.
+The tool then uses temporary crates for all packages listed in that file in
+order to retrieve their latest versions available and then `cargo install` for
+those that do indeed need an install or update using the results from the
+version check. That enables one to install and maintain all packages up-to-date,
+but also to keep all of one's workstations synchronized by sharing the file
+between them in some way, using Git for example.
 
 [cargo-update]: https://github.com/nabijaczleweli/cargo-update
 [cargo-updater]: https://github.com/pombadev/cargo-updater
@@ -874,7 +873,7 @@ Simply run `cargo liner ship` in order to:
    Whenever the first attempt fails, it is logged as a `DEBUG` message before
    attempting the default, so use `-vv` to investiguate if your configuration
    seems not to be taken into account.
- * Check the latest available version for each of them using `cargo search`.
+ * Check the latest available version for each of them.
  * Run `cargo install` or `cargo binstall` for each that needs an install or
    update, respecting the version requirements.
  * Self-update only if `--no-self` is not given.

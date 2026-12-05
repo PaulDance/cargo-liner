@@ -1,0 +1,8 @@
+ INFO  cargo_liner::cargo > Fetching latest package versions...
+ INFO  cargo_liner::commands::ship > Results:
+┌──────┬─────────────┬─────────────┬────────┐
+│ Name │ Old version │ New version │ Status │
+├──────┼─────────────┼─────────────┼────────┤
+│ abc  │ 0.0.0       │ ø           │ ✔      │
+└──────┴─────────────┴─────────────┴────────┘
+ INFO  cargo_liner                 > Done.
