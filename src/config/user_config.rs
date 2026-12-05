@@ -174,7 +174,6 @@ mod tests {
     use std::path::Path;
     use std::{env, iter};
 
-    use indoc::indoc;
     use semver::VersionReq;
 
     use super::*;
@@ -1505,19 +1504,16 @@ mod tests {
             }
             .to_string_pretty()
             .unwrap(),
-            indoc!(
-                r#"
-                    [packages]
-                    a = "^1.2.3"
-                    b = "^1.2"
-                    c = "^1"
-                    d = "*"
-                    e = "1.*"
-                    f = "1.2.*"
-                    g = "~1.2"
-                    h = "~1"
-                "#,
-            ),
+            "[packages]\n\
+             a = \"^1.2.3\"\n\
+             b = \"^1.2\"\n\
+             c = \"^1\"\n\
+             d = \"*\"\n\
+             e = \"1.*\"\n\
+             f = \"1.2.*\"\n\
+             g = \"~1.2\"\n\
+             h = \"~1\"\n\
+            ",
         );
     }
 
